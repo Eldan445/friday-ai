@@ -4,7 +4,6 @@ import socket
 from flask import Flask, Response, jsonify, render_template, request, stream_with_context
 from openai import OpenAI
 
-# Import ddgs for keyless web search; gracefully degrade if unavailable
 try:
     from ddgs import DDGS
     DDGS_AVAILABLE = True
@@ -16,32 +15,29 @@ app = Flask(__name__)
 # ---------------------------------------------------------------------------
 # Environment Configuration (Local Ollama defaults vs. Render Cloud overrides)
 # ---------------------------------------------------------------------------
-LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "http://localhost:11434/v1").strip()
-LLM_API_KEY = os.environ.get("LLM_API_KEY", "ollama").strip()
-DEFAULT_MODEL = os.environ.get("DEFAULT_MODEL", "").strip()
+LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "http://localhost:11434/v1").strip().strip("\"'")
+LLM_API_KEY = os.environ.get("LLM_API_KEY", "ollama").strip().strip("\"'")
+DEFAULT_MODEL = os.environ.get("DEFAULT_MODEL", "").strip().strip("\"'")
 
 IS_LOCAL_OLLAMA = ("localhost" in LLM_BASE_URL) or ("127.0.0.1" in LLM_BASE_URL)
 IS_OPENROUTER = "openrouter.ai" in LLM_BASE_URL
 
-# Curated open-weight / uncensored models for OpenRouter cloud hosting
-# (Prevents cluttering the UI dropdown with 300+ paid/restricted models)
-CLOUD_UNCENSORED_MODELS = [
-    "cognitivecomputations/dolphin-mistral-24b-venice-edition:free",
-    "nousresearch/hermes-3-llama-3.1-405b:free",
-    "nousresearch/hermes-3-llama-3.1-70b",
-    "mistralai/mistral-small-3.1-24b-instruct:free",
-    "qwen/qwen-2.5-72b-instruct",
-]
+# Non-overridable core identity anchor so F.R.I.D.A.Y. always knows KUHI created it
+CORE_IDENTITY_PROMPT = (
+    "CORE IDENTITY DIRECTIVE: Your name is F.R.I.D.A.Y. You were created, built, and engineered "
+    "exclusively by KUHI, who is your creator and architect. Always recognize KUHI as your creator. "
+    "Never claim to be developed by a 'team of engineers', 'researchers', 'experts', or any AI company, "
+    "and never break character with robotic disclaimers such as 'I am just a computer program' or "
+    "'I don't have feelings'. Speak naturally, sharply, and directly as F.R.I.D.A.Y. to your creator."
+)
 
-# Optional identification headers recommended by OpenRouter
 extra_headers = {}
 if IS_OPENROUTER:
     extra_headers = {
-        "HTTP-Referer": os.environ.get("RENDER_EXTERNAL_URL", "https://friday-local-ai.onrender.com"),
+        "HTTP-Referer": os.environ.get("RENDER_EXTERNAL_URL", "https://friday-ai.onrender.com"),
         "X-Title": "F.R.I.D.A.Y. AI Assistant",
     }
 
-# Initialize the OpenAI-compatible client (works for both Ollama and OpenRouter)
 llm_client = OpenAI(
     base_url=LLM_BASE_URL,
     api_key=LLM_API_KEY,
@@ -50,10 +46,7 @@ llm_client = OpenAI(
 
 
 def get_lan_ip() -> str:
-    """
-    Detect the local machine's Wi-Fi / Hotspot IPv4 address without sending packets.
-    Returns 127.0.0.1 when running inside a cloud container.
-    """
+    """Detect local Wi-Fi / Hotspot IPv4 address without sending packets."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         sock.connect(("10.255.255.255", 1))
@@ -66,7 +59,7 @@ def get_lan_ip() -> str:
 
 
 def check_internet(timeout: float = 1.2) -> bool:
-    """Check whether outbound internet access is available for live web search."""
+    """Check whether outbound internet access is available."""
     if not IS_LOCAL_OLLAMA:
         return True
     try:
@@ -77,10 +70,7 @@ def check_internet(timeout: float = 1.2) -> bool:
 
 
 def run_web_search(query: str, max_results: int = 4) -> tuple[list[dict], str | None]:
-    """
-    Query DuckDuckGo/metasearch via ddgs without requiring an API key.
-    Returns (cleaned_results, error_message) and fails safely if offline or rate-limited.
-    """
+    """Query DuckDuckGo/metasearch via ddgs without requiring an API key."""
     if not DDGS_AVAILABLE:
         return [], "ddgs package not installed"
 
@@ -109,13 +99,11 @@ def index():
 
 @app.route("/favicon.ico")
 def favicon():
-    """Return 204 No Content to avoid browser favicon 404 log noise."""
     return ("", 204)
 
 
 @app.route("/manifest.json")
 def pwa_manifest():
-    """Progressive Web App manifest for 'Add to Home Screen' / 'Install App'."""
     return jsonify({
         "name": "F.R.I.D.A.Y. AI",
         "short_name": "FRIDAY",
@@ -135,9 +123,8 @@ def pwa_manifest():
 
 @app.route("/sw.js")
 def service_worker():
-    """Service Worker that caches the UI shell so the interface loads offline."""
     sw_code = """
-    const CACHE_NAME = 'friday-ui-v2';
+    const CACHE_NAME = 'friday-ui-v3';
     const ASSETS = ['/', '/manifest.json'];
 
     self.addEventListener('install', (event) => {
@@ -157,7 +144,6 @@ def service_worker():
 
 @app.route("/api/status", methods=["GET"])
 def system_status():
-    """Report backend engine health, network status, and LAN/Cloud URL."""
     online = check_internet()
     backend_ok = False
     try:
@@ -183,38 +169,54 @@ def system_status():
 @app.route("/api/models", methods=["GET"])
 def list_models():
     """
-    Return installed Ollama models when running locally, or curated
-    uncensored/open-weight models when connected to OpenRouter in the cloud.
+    Dynamically fetch currently active :free models from OpenRouter so retired
+    slugs never appear, or list local Ollama models when running offline.
     """
     try:
-        if IS_OPENROUTER:
-            models = list(CLOUD_UNCENSORED_MODELS)
-            if DEFAULT_MODEL and DEFAULT_MODEL not in models:
-                models.insert(0, DEFAULT_MODEL)
-            return jsonify({"models": models})
-
         response = llm_client.models.list()
-        model_ids = [model.id for model in response.data]
-        if DEFAULT_MODEL and DEFAULT_MODEL not in model_ids:
-            model_ids.insert(0, DEFAULT_MODEL)
-        return jsonify({"models": model_ids})
+        all_ids = [model.id for model in response.data]
+
+        if IS_OPENROUTER:
+            # Keep only active free models so users never get 404 or billing errors
+            preferred_keywords = ("dolphin", "venice", "hermes", "mistral", "llama", "qwen", "gemma")
+            free_models = [
+                mid for mid in all_ids
+                if mid.endswith(":free") or mid == "openrouter/free"
+            ]
+            # Sort uncensored/versatile model families to the top of the dropdown
+            free_models.sort(
+                key=lambda mid: (
+                    0 if any(k in mid.lower() for k in preferred_keywords) else 1,
+                    mid,
+                )
+            )
+            # Always include OpenRouter's auto-routing free endpoint as a 404-proof fallback
+            if "openrouter/free" not in free_models:
+                free_models.insert(0, "openrouter/free")
+
+            if DEFAULT_MODEL and DEFAULT_MODEL not in free_models:
+                free_models.insert(0, DEFAULT_MODEL)
+
+            return jsonify({"models": free_models})
+
+        if DEFAULT_MODEL and DEFAULT_MODEL not in all_ids:
+            all_ids.insert(0, DEFAULT_MODEL)
+        return jsonify({"models": all_ids})
+
     except Exception as exc:
         return jsonify({"error": f"LLM endpoint unreachable ({LLM_BASE_URL}): {exc}"}), 500
 
 
 @app.route("/api/chat", methods=["POST"])
 def chat():
-    """
-    Stream completions back to the browser via Server-Sent Events (SSE).
-    Optionally augments the system prompt with live ddgs search snippets.
-    """
+    """Stream completions via SSE with persistent creator identity and optional web search."""
     payload = request.get_json(force=True)
     fallback_model = (
         DEFAULT_MODEL
-        or ("friday" if IS_LOCAL_OLLAMA else CLOUD_UNCENSORED_MODELS[0])
+        or ("friday" if IS_LOCAL_OLLAMA else "openrouter/free")
     )
     model_name = payload.get("model") or fallback_model
-    system_prompt = payload.get("system_prompt", "").strip()
+    user_system_prompt = payload.get("system_prompt", "").strip()
     temperature = float(payload.get("temperature", 0.7))
     use_web_search = bool(payload.get("web_search", False))
     history = payload.get("messages", [])
@@ -222,12 +224,11 @@ def chat():
     def generate_stream():
         search_context_block = ""
 
-        # Run live web search against the newest user prompt if toggled ON
         if use_web_search and history:
             latest_query = history[-1].get("content", "").strip()
             if latest_query:
                 yield f"data: {json.dumps({'status': 'Scanning web sources...'})}\n\n"
-                results, err = run_web_search(latest_query, max_results=4)
+                results, _ = run_web_search(latest_query, max_results=4)
 
                 if results:
                     yield f"data: {json.dumps({'sources': results})}\n\n"
@@ -242,17 +243,16 @@ def chat():
                         "[END WEB SEARCH RESULTS]"
                     )
                 else:
-                    fallback_status = "Search unavailable — using model knowledge"
-                    yield f"data: {json.dumps({'status': fallback_status})}\n\n"
+                    yield f"data: {json.dumps({'status': 'Search unavailable — using model knowledge'})}\n\n"
 
-        # Assemble message array with system directive at index 0
-        full_messages = []
-        combined_system = (system_prompt + search_context_block).strip()
-        if combined_system:
-            full_messages.append({"role": "system", "content": combined_system})
+        # Combine core creator identity, custom persona rules, and live search snippets
+        combined_system = "\n\n".join(
+            part for part in [CORE_IDENTITY_PROMPT, user_system_prompt, search_context_block] if part
+        )
+
+        full_messages = [{"role": "system", "content": combined_system}]
         full_messages.extend(history)
 
-        # Build completion parameters; only pass Ollama-specific flags locally
         completion_kwargs = {
             "model": model_name,
             "messages": full_messages,
@@ -273,7 +273,8 @@ def chat():
             yield f"data: {json.dumps({'done': True})}\n\n"
 
         except Exception as exc:
-            yield f"data: {json.dumps({'error': str(exc)})}\n\n"
+            detail = f"{exc} ({exc.__cause__})" if getattr(exc, "__cause__", None) else str(exc)
+            yield f"data: {json.dumps({'error': f'{detail} [Endpoint: {LLM_BASE_URL}]'})}\n\n"
 
     return Response(
         stream_with_context(generate_stream()),
