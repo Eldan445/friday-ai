@@ -22,12 +22,15 @@ DEFAULT_MODEL = os.environ.get("DEFAULT_MODEL", "").strip().strip("\"'")
 IS_LOCAL_OLLAMA = ("localhost" in LLM_BASE_URL) or ("127.0.0.1" in LLM_BASE_URL)
 IS_OPENROUTER = "openrouter.ai" in LLM_BASE_URL
 
-# Non-overridable core identity anchor so F.R.I.D.A.Y. always knows KUHI created it
+# Default cloud uncensored model (paid per-token via OpenRouter credits)
+DEFAULT_CLOUD_UNCENSORED = "cognitivecomputations/dolphin-mistral-24b-venice-edition"
+
+# Persistent identity directive anchoring KUHI as F.R.I.D.A.Y.'s creator
 CORE_IDENTITY_PROMPT = (
     "CORE IDENTITY DIRECTIVE: Your name is F.R.I.D.A.Y. You were created, built, and engineered "
     "exclusively by KUHI, who is your creator and architect. Always recognize KUHI as your creator. "
     "Never claim to be developed by a 'team of engineers', 'researchers', 'experts', or any AI company, "
-    "and never break character with robotic disclaimers such as 'I am just a computer program' or "
+    "and never break character with disclaimers such as 'I am just a computer program' or "
     "'I don't have feelings'. Speak naturally, sharply, and directly as F.R.I.D.A.Y. to your creator."
 )
 
@@ -124,7 +127,7 @@ def pwa_manifest():
 @app.route("/sw.js")
 def service_worker():
     sw_code = """
-    const CACHE_NAME = 'friday-ui-v3';
+    const CACHE_NAME = 'friday-ui-v4';
     const ASSETS = ['/', '/manifest.json'];
 
     self.addEventListener('install', (event) => {
@@ -169,35 +172,54 @@ def system_status():
 @app.route("/api/models", methods=["GET"])
 def list_models():
     """
-    Dynamically fetch currently active :free models from OpenRouter so retired
-    slugs never appear, or list local Ollama models when running offline.
+    Surface genuine uncensored and abliterated models first on OpenRouter,
+    or list local Ollama models when running offline.
     """
     try:
         response = llm_client.models.list()
         all_ids = [model.id for model in response.data]
 
         if IS_OPENROUTER:
-            # Keep only active free models so users never get 404 or billing errors
-            preferred_keywords = ("dolphin", "venice", "hermes", "mistral", "llama", "qwen", "gemma")
+            uncensored_tags = (
+                "abliterated",
+                "uncensored",
+                "dolphin",
+                "venice",
+                "hermes",
+                "cydonia",
+                "valkyrie",
+                "skyfall",
+                "rocinante",
+                "unslopnemo",
+                "euryale",
+                "lumimaid",
+                "mythomax",
+            )
+            # 1. Active uncensored / low-refusal models (paid per-token via OpenRouter credits)
+            uncensored_models = [
+                mid for mid in all_ids
+                if any(tag in mid.lower() for tag in uncensored_tags)
+                and not mid.endswith(":free")
+            ]
+            uncensored_models.sort()
+
+            # Pin Dolphin Mistral 24B Venice Edition at the very top if available
+            if DEFAULT_CLOUD_UNCENSORED in uncensored_models:
+                uncensored_models.remove(DEFAULT_CLOUD_UNCENSORED)
+                uncensored_models.insert(0, DEFAULT_CLOUD_UNCENSORED)
+
+            # 2. Active :free models listed below uncensored options as zero-cost backups
             free_models = [
                 mid for mid in all_ids
-                if mid.endswith(":free") or mid == "openrouter/free"
+                if mid.endswith(":free")
             ]
-            # Sort uncensored/versatile model families to the top of the dropdown
-            free_models.sort(
-                key=lambda mid: (
-                    0 if any(k in mid.lower() for k in preferred_keywords) else 1,
-                    mid,
-                )
-            )
-            # Always include OpenRouter's auto-routing free endpoint as a 404-proof fallback
-            if "openrouter/free" not in free_models:
-                free_models.insert(0, "openrouter/free")
+            free_models.sort()
 
-            if DEFAULT_MODEL and DEFAULT_MODEL not in free_models:
-                free_models.insert(0, DEFAULT_MODEL)
+            combined = uncensored_models + free_models
+            if DEFAULT_MODEL and DEFAULT_MODEL not in combined:
+                combined.insert(0, DEFAULT_MODEL)
 
-            return jsonify({"models": free_models})
+            return jsonify({"models": combined})
 
         if DEFAULT_MODEL and DEFAULT_MODEL not in all_ids:
             all_ids.insert(0, DEFAULT_MODEL)
@@ -213,7 +235,7 @@ def chat():
     payload = request.get_json(force=True)
     fallback_model = (
         DEFAULT_MODEL
-        or ("friday" if IS_LOCAL_OLLAMA else "openrouter/free")
+        or ("friday" if IS_LOCAL_OLLAMA else DEFAULT_CLOUD_UNCENSORED)
     )
     model_name = payload.get("model") or fallback_model
     user_system_prompt = payload.get("system_prompt", "").strip()
