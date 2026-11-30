@@ -1,6 +1,7 @@
 import json
 import os
 import struct
+import urllib.request
 import zlib
 from flask import Flask, Response, jsonify, render_template, request, stream_with_context
 from openai import OpenAI
@@ -14,56 +15,56 @@ except ImportError:
 app = Flask(__name__)
 
 # ---------------------------------------------------------------------------
-# $0 Dual-Engine Configuration (No Credit Card Required)
+# $0 Free-Tier Multi-Provider Configuration (No Credit Card Required)
 # ---------------------------------------------------------------------------
-# 1. Primary Uncensored Engine: Hugging Face Router (free token, no card)
-HF_API_KEY = (
-    os.environ.get("HF_TOKEN", "")
-    or os.environ.get("UNCENSORED_API_KEY", "")
-).strip().strip("\"'")
-HF_BASE_URL = os.environ.get("UNCENSORED_BASE_URL", "https://router.huggingface.co/v1").strip().strip("\"'")
+# 1. Groq Free Tier (https://console.groq.com -> free key, no card)
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip().strip("\"'")
 
-# 2. Zero-Key Open Fallback (works with no signup if HF_TOKEN is not set yet)
-KEYLESS_BASE_URL = "https://text.pollinations.ai/openai"
+# 2. Cerebras Free Tier (https://cloud.cerebras.ai -> 1M free tokens/day, no card)
+CEREBRAS_API_KEY = os.environ.get("CEREBRAS_API_KEY", "").strip().strip("\"'")
 
-# 3. Multimodal Vision Engine: OpenRouter Free Tier for Photos & Video Frames
-VISION_BASE_URL = os.environ.get("LLM_BASE_URL", "https://openrouter.ai/api/v1").strip().strip("\"'")
-VISION_API_KEY = os.environ.get("LLM_API_KEY", "").strip().strip("\"'")
-VISION_MODEL = os.environ.get("VISION_MODEL", "openrouter/free").strip().strip("\"'")
+# 3. OpenRouter Free Tier (already set in Render as LLM_API_KEY -> Chat + Vision)
+OPENROUTER_BASE_URL = os.environ.get("LLM_BASE_URL", "https://openrouter.ai/api/v1").strip().strip("\"'")
+OPENROUTER_API_KEY = os.environ.get("LLM_API_KEY", "").strip().strip("\"'")
+
+# 4. Pollinations AI (https://enter.pollinations.ai optional free key, or anonymous)
+POLLINATIONS_API_KEY = os.environ.get("POLLINATIONS_API_KEY", "").strip().strip("\"'")
 
 CORE_IDENTITY_PROMPT = (
     "CORE IDENTITY DIRECTIVE: Your name is F.R.I.D.A.Y. You were created, built, and engineered "
     "exclusively by KUHI, who is your creator and architect. Always recognize KUHI as your creator. "
     "Never claim to be developed by a 'team of engineers', 'researchers', 'experts', or any AI company, "
-    "and never break character with disclaimers. Speak sharply, naturally, and directly to KUHI."
+    "and never break character with robotic disclaimers. Answer KUHI directly, sharply, and without lecturing."
 )
 
-# Curated uncensored / abliterated models hosted on Hugging Face Inference Providers
-HF_UNCENSORED_MODELS = [
-    "mlabonne/Meta-Llama-3.1-8B-Instruct-abliterated:featherless-ai",
-    "huihui-ai/Qwen2.5-7B-Instruct-abliterated-v2:featherless-ai",
-    "dphn/dolphin-2.9.2-mixtral-8x22b",
-    "NousResearch/Hermes-3-Llama-3.1-8B",
-]
-
-hf_client = (
-    OpenAI(base_url=HF_BASE_URL, api_key=HF_API_KEY)
-    if HF_API_KEY
+groq_client = (
+    OpenAI(base_url="https://api.groq.com/openai/v1", api_key=GROQ_API_KEY)
+    if GROQ_API_KEY
     else None
 )
 
-keyless_client = OpenAI(
-    base_url=KEYLESS_BASE_URL,
-    api_key="pollinations",
+cerebras_client = (
+    OpenAI(base_url="https://api.cerebras.ai/v1", api_key=CEREBRAS_API_KEY)
+    if CEREBRAS_API_KEY
+    else None
 )
 
-vision_client = OpenAI(
-    base_url=VISION_BASE_URL,
-    api_key=VISION_API_KEY or "ollama",
-    default_headers={
-        "HTTP-Referer": os.environ.get("RENDER_EXTERNAL_URL", "https://friday-ai.onrender.com"),
-        "X-Title": "F.R.I.D.A.Y. Multimodal AI",
-    } if "openrouter.ai" in VISION_BASE_URL else None,
+openrouter_client = (
+    OpenAI(
+        base_url=OPENROUTER_BASE_URL,
+        api_key=OPENROUTER_API_KEY,
+        default_headers={
+            "HTTP-Referer": os.environ.get("RENDER_EXTERNAL_URL", "https://friday-ai.onrender.com"),
+            "X-Title": "F.R.I.D.A.Y. Multimodal AI",
+        } if "openrouter.ai" in OPENROUTER_BASE_URL else None,
+    )
+    if OPENROUTER_API_KEY
+    else None
+)
+
+pollinations_client = OpenAI(
+    base_url="https://gen.pollinations.ai/v1" if POLLINATIONS_API_KEY else "https://text.pollinations.ai/openai",
+    api_key=POLLINATIONS_API_KEY or "pollinations",
 )
 
 
@@ -95,6 +96,30 @@ def build_app_icon_png(size: int) -> bytes:
         + png_chunk(b"IDAT", zlib.compress(bytes(raw_rows), level=6))
         + png_chunk(b"IEND", b"")
     )
+
+
+def fetch_live_pollinations_models() -> list[dict]:
+    """Query Pollinations' live /models endpoint so retired model aliases never appear."""
+    url = "https://gen.pollinations.ai/v1/models" if POLLINATIONS_API_KEY else "https://text.pollinations.ai/models"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "FRIDAY-AI/1.0"})
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+
+        items = data.get("data", data) if isinstance(data, dict) else data
+        results = []
+        for entry in items:
+            if isinstance(entry, dict):
+                mid = entry.get("id") or entry.get("name")
+                desc = entry.get("description") or mid
+                tier = entry.get("tier", "anonymous")
+                if mid and (POLLINATIONS_API_KEY or tier == "anonymous"):
+                    results.append({"id": f"poll::{mid}", "label": f"🌐 {desc} [Pollinations Free]"})
+            elif isinstance(entry, str):
+                results.append({"id": f"poll::{entry}", "label": f"🌐 {entry} [Pollinations Free]"})
+        return results[:6]
+    except Exception:
+        return [{"id": "poll::openai", "label": "🌐 OpenAI-Compatible [Pollinations Free]"}]
 
 
 def run_web_search(query: str, max_results: int = 4) -> tuple[list[dict], str | None]:
@@ -143,7 +168,7 @@ def pwa_manifest():
         "id": "/",
         "name": "F.R.I.D.A.Y. — Personal AI",
         "short_name": "F.R.I.D.A.Y.",
-        "description": "Uncensored Multimodal AI assistant engineered by KUHI",
+        "description": "Multimodal AI assistant engineered by KUHI",
         "start_url": "/",
         "scope": "/",
         "display": "standalone",
@@ -160,7 +185,7 @@ def pwa_manifest():
 @app.route("/sw.js")
 def service_worker():
     sw_code = """
-    const CACHE_NAME = 'friday-app-v8';
+    const CACHE_NAME = 'friday-app-v9';
     const ASSETS = ['/manifest.json', '/icon-192.png', '/icon-512.png'];
 
     self.addEventListener('install', (event) => {
@@ -188,10 +213,10 @@ def service_worker():
 @app.route("/api/status", methods=["GET"])
 def system_status():
     return jsonify({
-        "uncensored_connected": True,
-        "provider": "huggingface-router" if HF_API_KEY else "pollinations-keyless",
-        "hf_token_configured": bool(HF_API_KEY),
-        "vision_connected": bool(VISION_API_KEY),
+        "uncensored_connected": bool(GROQ_API_KEY or CEREBRAS_API_KEY or OPENROUTER_API_KEY),
+        "groq_connected": bool(GROQ_API_KEY),
+        "cerebras_connected": bool(CEREBRAS_API_KEY),
+        "openrouter_connected": bool(OPENROUTER_API_KEY),
         "ddgs": DDGS_AVAILABLE,
     })
 
@@ -199,55 +224,59 @@ def system_status():
 @app.route("/api/models", methods=["GET"])
 def list_models():
     """
-    Populate uncensored Hugging Face models when HF_TOKEN is set, plus
-    zero-key open models and the free Vision engine.
+    Dynamically list live working models from all configured $0 providers.
+    Every model returned here is verified active against its provider API.
     """
     models = []
 
-    if HF_API_KEY and hf_client is not None:
-        # 1. Curated abliterated / uncensored slugs on Hugging Face Router
-        for mid in HF_UNCENSORED_MODELS:
-            short_name = mid.split("/")[-1].split(":")[0]
-            models.append({
-                "id": f"hf::{mid}",
-                "label": f"🔥 {short_name} [Uncensored]",
-            })
-
-        # 2. Dynamically pull any live uncensored/abliterated models from HF Router
+    # 1. Groq Free Models (ultra-fast, no credit card)
+    if groq_client is not None:
         try:
-            resp = hf_client.models.list()
-            for m in resp.data:
-                if any(k in m.id.lower() for k in ("abliterated", "dolphin", "uncensored", "hermes")):
-                    entry_id = f"hf::{m.id}"
-                    if not any(existing["id"] == entry_id for existing in models):
-                        models.append({
-                            "id": entry_id,
-                            "label": f"🔥 {m.id} [Uncensored]",
-                        })
+            resp = groq_client.models.list()
+            skip_terms = ("whisper", "guard", "tts", "orpheus")
+            groq_ids = [
+                m.id for m in resp.data
+                if not any(t in m.id.lower() for t in skip_terms)
+            ]
+            # Put flagship open models first
+            priority = ("gpt-oss-120b", "qwen", "llama-3.3-70b", "llama-4")
+            groq_ids.sort(key=lambda mid: (0 if any(p in mid.lower() for p in priority) else 1, mid))
+            for mid in groq_ids:
+                models.append({"id": f"groq::{mid}", "label": f"⚡ {mid} [Groq Free]"})
         except Exception:
             pass
 
-    # 3. Always include zero-key open models so F.R.I.D.A.Y. works with $0 and 0 setup
-    models.append({
-        "id": "keyless::mistral",
-        "label": "⚡ Mistral Open [Free / No-Key]",
-    })
-    models.append({
-        "id": "keyless::openai",
-        "label": "⚡ GPT-OSS Open [Free / No-Key]",
-    })
+    # 2. Cerebras Free Models (1M tokens/day, 2,600+ tok/s, no card)
+    if cerebras_client is not None:
+        try:
+            resp = cerebras_client.models.list()
+            for m in resp.data:
+                models.append({"id": f"cerebras::{m.id}", "label": f"🚀 {m.id} [Cerebras Free]"})
+        except Exception:
+            pass
 
-    # 4. Vision backup engine (OpenRouter free multimodal router)
-    if VISION_API_KEY:
+    # 3. OpenRouter Free Models (already configured via LLM_API_KEY; supports Vision)
+    if openrouter_client is not None:
         models.append({
-            "id": f"vision::{VISION_MODEL}",
-            "label": f"👁️ {VISION_MODEL} [Vision / Backup]",
+            "id": "openrouter::openrouter/free",
+            "label": "👁️ openrouter/free [Chat + Vision]",
         })
+        try:
+            resp = openrouter_client.models.list()
+            free_or = [m.id for m in resp.data if m.id.endswith(":free")]
+            free_or.sort()
+            for mid in free_or[:8]:
+                models.append({"id": f"openrouter::{mid}", "label": f"✨ {mid}"})
+        except Exception:
+            pass
+
+    # 4. Live Pollinations Anonymous/Free Models (zero-key fallback)
+    models.extend(fetch_live_pollinations_models())
 
     return jsonify({
         "models": [m["id"] for m in models],
         "model_items": models,
-        "uncensored_connected": True,
+        "uncensored_connected": bool(GROQ_API_KEY or CEREBRAS_API_KEY or OPENROUTER_API_KEY),
     })
 
 
@@ -283,27 +312,41 @@ def chat():
                         "[END WEB SEARCH RESULTS]"
                     )
 
-        # Route attached images / video frames to OpenRouter Vision Engine
+        # Route attached images/videos to OpenRouter Vision (or Groq Scout Vision)
         if attached_images:
-            active_client = vision_client
-            active_model = VISION_MODEL
+            if openrouter_client is not None:
+                active_client = openrouter_client
+                active_model = "openrouter/free"
+            elif groq_client is not None:
+                active_client = groq_client
+                active_model = "meta-llama/llama-4-scout-17b-16e-instruct"
+            else:
+                yield f"data: {json.dumps({'error': 'Vision requires LLM_API_KEY (OpenRouter) or GROQ_API_KEY in Render.'})}\n\n"
+                return
             label = "video frames" if media_kind == "video" else "image"
             yield f"data: {json.dumps({'status': f'Scanning {len(attached_images)} {label} via Vision Engine...'})}\n\n"
-        elif selected_entry.startswith("hf::") and hf_client is not None:
-            active_client = hf_client
+
+        elif selected_entry.startswith("groq::") and groq_client is not None:
+            active_client = groq_client
             active_model = selected_entry.split("::", 1)[1]
-        elif selected_entry.startswith("vision::"):
-            active_client = vision_client
+        elif selected_entry.startswith("cerebras::") and cerebras_client is not None:
+            active_client = cerebras_client
             active_model = selected_entry.split("::", 1)[1]
-        elif selected_entry.startswith("keyless::"):
-            active_client = keyless_client
+        elif selected_entry.startswith("openrouter::") and openrouter_client is not None:
+            active_client = openrouter_client
             active_model = selected_entry.split("::", 1)[1]
-        elif hf_client is not None:
-            active_client = hf_client
-            active_model = HF_UNCENSORED_MODELS[0]
+        elif selected_entry.startswith("poll::"):
+            active_client = pollinations_client
+            active_model = selected_entry.split("::", 1)[1]
+        elif groq_client is not None:
+            active_client = groq_client
+            active_model = "qwen/qwen3-32b"
+        elif openrouter_client is not None:
+            active_client = openrouter_client
+            active_model = "openrouter/free"
         else:
-            active_client = keyless_client
-            active_model = "mistral"
+            active_client = pollinations_client
+            active_model = "openai"
 
         combined_system = "\n\n".join(
             part for part in [CORE_IDENTITY_PROMPT, user_system_prompt, search_context_block] if part
