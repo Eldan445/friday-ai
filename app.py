@@ -1,4 +1,4 @@
-import base64
+﻿import base64
 import io
 import json
 import os
@@ -65,7 +65,7 @@ def extract_uploaded_files(files_payload: list[dict], max_chars_per_file: int = 
         try:
             raw_bytes = base64.b64decode(b64_clean)
         except Exception as exc:
-            extracted_blocks.append(f"[FILE: {filename} — Failed to decode base64: {exc}]")
+            extracted_blocks.append(f"[FILE: {filename} â€” Failed to decode base64: {exc}]")
             continue
 
         text_content = ""
@@ -258,8 +258,8 @@ def chat():
             "keep_alive": -1,
             "options": {
                 "temperature": temperature,
-                "num_ctx": 4096,
-                "num_predict": 450,
+                "num_ctx": 8192,
+                "num_predict": 2048,
             },
         }
 
